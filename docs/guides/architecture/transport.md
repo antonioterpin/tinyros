@@ -135,9 +135,12 @@ Each client runs:
 
 ## Shutdown semantics
 
-- Server shutdown closes the listen socket, shuts down every live peer
-  socket to break reader `recv()` calls, drains the callback queue, then
-  joins every thread with a caller-provided timeout.
+- Server shutdown stops accepting connections and admitting calls, then
+  cancels callbacks that are still queued. Running callbacks finish and
+  can send their replies on existing connections. The server then shuts
+  down those connections and releases their resources. The caller's
+  timeout applies to the accept and reader joins. Running callbacks may
+  take longer.
 - Client shutdown enqueues a `BYE` frame, then the stop sentinel, then
   reaps any in-flight shm blocks that never made it to the wire.
 

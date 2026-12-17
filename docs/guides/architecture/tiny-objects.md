@@ -13,7 +13,14 @@ Operational reference for `TinyServer`, `TinyClient`, and `TinyNode`. The wire p
 1. **`__init__`** — allocate the worker pool, the in-flight semaphore, and per-connection bookkeeping. No socket activity yet.
 2. **`bind(name, fn)`** — register a callback. Must run before `start()`; the dispatch path reads `_callbacks` without locking, so accepting new bindings while inbound calls are in flight would race. `bind` after `start` raises `RuntimeError`.
 3. **`start(block=False)`** — bind the listen socket, spawn the accept thread, and (optionally) join it. Synchronous: by the time `start` returns, peers can connect.
-4. **`close(timeout=...)`** — clear the running flag, close the listen socket, and join the accept thread *first*. Only after the accept loop is gone do we snapshot and shut down every peer socket to break reader `recv()` calls (this avoids a race where a just-accepted connection could miss the snapshot and leak its reader thread); then join the reader threads with the caller's timeout. The worker pool is drained with `wait=True` afterwards, so an already-running callback can extend `close()` past the configured timeout. `cancel_futures=True` prevents queued-but-not-yet-running callbacks from starting.
+4. **`close(timeout=...)`** — stop accepting connections and admitting
+   calls, and close the listen socket. Cancel queued callbacks and wait
+   for running workers to finish, including their reply writes. During
+   shutdown, readers leave peer sockets and send locks for `close()` to
+   release after the drain. The timeout applies to each accept or reader
+   join. A running callback can extend shutdown beyond that timeout.
+   Call `close()` outside the callback pool so the caller can wait for
+   the workers to finish.
 
 ### Worker pool and in-flight cap
 
@@ -35,7 +42,12 @@ The reader acquires a `BoundedSemaphore` slot before every `pool.submit`; the do
 
 ### Submit during shutdown
 
-`ThreadPoolExecutor.submit` raises `RuntimeError` if the pool is already shutting down. `_submit_call` catches it, releases the semaphore slot, and returns quietly: the close path will tear the connection down on its own without a spurious "frame handler failed" log.
+A reader waiting for an in-flight slot checks admission again after
+acquiring it. Connection registration and worker submission share the
+shutdown state lock, so neither can occur after admission closes. A
+worker that picks up queued work during the transition skips the callback
+if admission has already closed. The worker future releases its
+in-flight slot on completion or cancellation.
 
 ---
 
@@ -91,7 +103,7 @@ This guarantees `/dev/shm` does not accumulate orphan blocks across repeated sen
    4. **`server.start(block=False)`** — open the listen socket. The node is now reachable from peers.
    5. **`_setup_publishing`** — open one `TinyClient` per distinct `(host, port)` this node publishes to.
 2. **`publish(topic, msg)`** — for each subscription on `topic`, dispatch the message via the corresponding client and return a list of futures.
-3. **`shutdown()`** — close every client, close the server, unregister the atexit hook.
+3. **`shutdown()`** — unregister the atexit hook, drain and close the server, then close outbound clients.
 
 ### Why bind-then-start-then-dial
 
