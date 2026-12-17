@@ -46,7 +46,10 @@ calling `.result()` on it, the caller sees one of:
 | Callback raised something un-picklable | `exception` set | A synthesized `RuntimeError` naming the original type. |
 | Encode failed before send (e.g., un-picklable arg) | `exception` set | `SerializationError`. |
 | Connection dropped or never established | `exception` set | `ConnectionLost`. |
-| Server is shutting down mid-call | `exception` set | `ConnectionLost`. |
+| Server shuts down before the callback starts | `exception` set | `ConnectionLost` when the connection closes. |
+
+During graceful server shutdown, running callbacks can still return
+values or exceptions to connected clients before the connection closes.
 
 **Recommended catch pattern:**
 
@@ -83,7 +86,7 @@ operator's problem to fix?".
 | Inbound CALL_LARGE shm materialization fails (segment missing) | error | Synthesize a failure REPLY, do not drop the conn. |
 | Callback raises an exception | (unlogged on server, propagated to caller) | The exception is shipped back as part of the REPLY frame. |
 | Callback's return value is un-picklable | warning | Substitute a `RuntimeError`; the caller sees that instead of hanging. |
-| `ThreadPoolExecutor.submit` returns `RuntimeError` | (unlogged) | Pool is shutting down; drop the slot silently. |
+| `ThreadPoolExecutor.submit` returns `RuntimeError` | (unlogged) | Release the slot silently if the executor rejects submission. |
 | `ThreadPoolExecutor.submit` raises anything else | error + traceback | Re-raise after releasing the in-flight slot. This is a bug. |
 | Reader handler raises `SerializationError` | warning | Drop the connection. |
 | Reader handler raises anything else | error + traceback | Drop the connection. This is a bug. |
