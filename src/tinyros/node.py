@@ -422,7 +422,7 @@ class TinyNode:
         return futures
 
     def shutdown(self) -> None:
-        """Shut the server and every outbound client down.
+        """Drain running server calls, then close every outbound client.
 
         Unregisters the atexit hook up front so long-running processes
         that create and destroy nodes dynamically don't accumulate

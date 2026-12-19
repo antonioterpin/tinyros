@@ -166,33 +166,30 @@ class TinyServer:
             self._started = True
             self._running.set()
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self.host, self.port))
-        sock.listen(_LISTEN_BACKLOG)
-        sock.settimeout(_ACCEPT_POLL_S)
-        self._server_sock = sock
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((self.host, self.port))
+            sock.listen(_LISTEN_BACKLOG)
+            sock.settimeout(_ACCEPT_POLL_S)
+            self._server_sock = sock
 
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop,
-            daemon=True,
-            name=f"tinyros-accept-{self.name}",
-        )
-        self._accept_thread.start()
+            self._accept_thread = threading.Thread(
+                target=self._accept_loop,
+                args=(sock,),
+                daemon=True,
+                name=f"tinyros-accept-{self.name}",
+            )
+            self._accept_thread.start()
 
         if block:
             self._accept_thread.join()
 
     def close(self, timeout: float | None = 2.0) -> None:
-        """Stop the server and release resources.
+        """Stop accepting calls, cancel queued work, and drain running calls.
 
-        ``timeout`` gates the joins for the accept and reader threads.
-        The worker pool is drained with ``wait=True`` afterwards, so a
-        callback already running can extend ``close()`` past the
-        configured timeout; queued-but-not-yet-running callbacks are
-        cancelled via ``cancel_futures=True``. If you need a hard upper
-        bound, detach the server in a supervisor and reap the process
-        externally.
+        Existing connections stay open until running workers finish sending
+        their replies. Call from outside the server's callback pool.
+        Running callbacks can extend shutdown past the join timeout.
 
         Args:
             timeout: Per-thread join timeout for the accept and reader
@@ -210,9 +207,8 @@ class TinyServer:
                 pass
             self._server_sock = None
 
-        # Join the accept loop before snapshotting so a race-accepted
-        # connection can't be registered after the snapshot and leak
-        # its reader thread out of close().
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
         if self._accept_thread is not None:
             self._accept_thread.join(timeout=timeout)
 
@@ -220,41 +216,19 @@ class TinyServer:
             conns = list(self._conns)
             readers = list(self._reader_threads.values())
         for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._drop_conn(conn)
 
         for t in readers:
             t.join(timeout=timeout)
 
-        self._pool.shutdown(wait=True, cancel_futures=True)
-
-    def _accept_loop(self) -> None:
+    def _accept_loop(self, server_sock: socket.socket) -> None:
         """Accept inbound connections and spawn a reader per peer."""
-        server_sock = self._server_sock
-        if server_sock is None:
-            raise RuntimeError(
-                f"{self.name}: accept loop started without a bound socket"
-            )
         while self._running.is_set():
             try:
                 conn, _ = server_sock.accept()
             except TimeoutError:
                 continue
             except OSError:
-                return
-            # close() may have cleared _running while accept() was
-            # blocking; drop the new conn instead of leaking a reader.
-            if not self._running.is_set():
-                try:
-                    conn.close()
-                except OSError:
-                    pass
                 return
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(_READ_POLL_S)
@@ -264,7 +238,11 @@ class TinyServer:
                 daemon=True,
                 name=f"tinyros-reader-{self.name}-{conn.fileno()}",
             )
-            with self._conns_lock:
+            # Serialize registration with close(), even if its join times out.
+            with self._state_lock, self._conns_lock:
+                if not self._running.is_set():
+                    conn.close()
+                    return
                 self._conns.add(conn)
                 self._conn_send_locks[conn] = threading.Lock()
                 self._reader_threads[conn] = reader
@@ -326,7 +304,10 @@ class TinyServer:
                     )
                     return
         finally:
-            self._drop_conn(conn)
+            with self._state_lock:
+                # During shutdown, close() owns the socket through reply drain.
+                if self._running.is_set():
+                    self._drop_conn(conn)
 
     def _handle_frame(
         self, conn: socket.socket, kind: int, body: bytes
@@ -378,13 +359,13 @@ class TinyServer:
         else:
             return
         try:
-            fut = self._pool.submit(fn, *args)
+            with self._state_lock:
+                if not self._running.is_set():
+                    self._pool_semaphore.release()
+                    return
+                fut = self._pool.submit(self._run_call, fn, args)
         except RuntimeError:
-            # ThreadPoolExecutor.submit() raises RuntimeError exactly
-            # when the pool is shut down. Expected during close():
-            # drop the slot and the call; the reader loop will notice
-            # _running fall and exit on its own without logging a
-            # spurious error.
+            # The executor can reject submits during interpreter shutdown.
             self._pool_semaphore.release()
             return
         except Exception:
@@ -399,6 +380,11 @@ class TinyServer:
             )
             raise
         fut.add_done_callback(lambda _f: self._pool_semaphore.release())
+
+    def _run_call(self, fn: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        """Skip work dequeued after admission closes and before cancellation."""
+        if self._running.is_set():
+            fn(*args)
 
     def _execute_large_call(self, conn: socket.socket, body: bytes) -> None:
         """Unpack a ``CALL_LARGE`` body and run the callback.
